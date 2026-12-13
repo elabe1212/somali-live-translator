@@ -1,4 +1,3 @@
-
 package com.example.somalilivetranslator
 
 import android.app.Service
@@ -7,8 +6,11 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 
@@ -16,6 +18,10 @@ class FloatingBubbleService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var bubble: TextView? = null
+    private var subtitle: TextView? = null
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val hideSubtitle = Runnable { subtitle?.visibility = View.GONE }
 
     private var paused = false
 
@@ -27,22 +33,29 @@ class FloatingBubbleService : Service() {
 
         if (bubble == null) {
             showBubble()
+            showSubtitleOverlay()
+
+            // Receive translated text from AudioCaptureService.
+            SubtitleBus.listener = { english, somali ->
+                handler.post { showSubtitle(english, somali) }
+            }
         }
 
         return START_STICKY
     }
 
-    private fun showBubble() {
-
-        windowManager =
-            getSystemService(WINDOW_SERVICE) as WindowManager
-
-        val type = if (Build.VERSION.SDK_INT >= 26) {
+    private fun overlayType(): Int =
+        if (Build.VERSION.SDK_INT >= 26) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
+
+    private fun showBubble() {
+
+        windowManager =
+            getSystemService(WINDOW_SERVICE) as WindowManager
 
         val view = TextView(this).apply {
 
@@ -88,7 +101,7 @@ class FloatingBubbleService : Service() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            type,
+            overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
@@ -103,13 +116,65 @@ class FloatingBubbleService : Service() {
         bubble = view
     }
 
-    override fun onDestroy() {
+    // Subtitle bar at the bottom of the screen. NOT_TOUCHABLE means taps pass
+    // straight through to the video app underneath.
+    private fun showSubtitleOverlay() {
 
-        bubble?.let {
-            windowManager.removeView(it)
+        val screenWidth = resources.displayMetrics.widthPixels
+
+        val view = TextView(this).apply {
+
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setBackgroundColor(Color.argb(200, 0, 0, 0))
+            gravity = Gravity.CENTER
+            setPadding(24, 16, 24, 16)
+            maxWidth = (screenWidth * 0.92).toInt()
+            visibility = View.GONE
         }
 
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = 160
+        }
+
+        windowManager.addView(view, params)
+        subtitle = view
+    }
+
+    private fun showSubtitle(english: String, somali: String) {
+
+        val view = subtitle ?: return
+
+        view.text = if (english.isBlank()) {
+            somali
+        } else {
+            "$somali\n($english)"
+        }
+        view.visibility = View.VISIBLE
+
+        handler.removeCallbacks(hideSubtitle)
+        handler.postDelayed(hideSubtitle, 7000)
+    }
+
+    override fun onDestroy() {
+
+        SubtitleBus.listener = null
+        handler.removeCallbacksAndMessages(null)
+
+        bubble?.let { windowManager.removeView(it) }
+        subtitle?.let { windowManager.removeView(it) }
+
         bubble = null
+        subtitle = null
 
         super.onDestroy()
     }

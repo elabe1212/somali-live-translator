@@ -1,8 +1,10 @@
 package com.example.somalilivetranslator
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -15,6 +17,7 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
     private val projectionRequest = 4102
+    private val permissionRequest = 4103
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,7 +58,52 @@ class MainActivity : Activity() {
         }
     }
 
+    // FIX: RECORD_AUDIO (and POST_NOTIFICATIONS on Android 13+) must be granted
+    // at runtime. Declaring them in the manifest is not enough.
     private fun requestCaptureConsent() {
+        val needed = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.RECORD_AUDIO
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.POST_NOTIFICATIONS
+        }
+
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), permissionRequest)
+        } else {
+            launchProjectionConsent()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == permissionRequest) {
+            // Notifications are optional; the microphone permission is required.
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                launchProjectionConsent()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Microphone permission is required for audio capture",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun launchProjectionConsent() {
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         startActivityForResult(manager.createScreenCaptureIntent(), projectionRequest)
     }

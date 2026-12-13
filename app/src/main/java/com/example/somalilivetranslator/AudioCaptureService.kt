@@ -1,4 +1,3 @@
-
 package com.example.somalilivetranslator
 
 import android.app.Notification
@@ -8,14 +7,20 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -37,9 +42,31 @@ class AudioCaptureService : Service() {
 
     private var projection: MediaProjection? = null
     private var recorder: AudioRecord? = null
+    private var captureThread: Thread? = null
 
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
+
+    private val client = TranslationClient(ApiConfig.GOOGLE_API_KEY)
+
+    // One worker keeps phrases in order. If the network is slow and more than
+    // 5 phrases queue up, the oldest are dropped so subtitles stay current.
+    private val worker = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(5),
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
+
+    @Volatile
+    private var lastErrorAt = 0L
+
+    // FIX: if the user revokes screen sharing from the system UI, shut down cleanly.
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            Log.i(TAG, "MediaProjection stopped by system")
+            stopCapture()
+        }
+    }
 
     override fun onStartCommand(
         intent: Intent?,
@@ -65,6 +92,10 @@ class AudioCaptureService : Service() {
 
                 if (data != null) {
                     startCapture(resultCode, data)
+                } else {
+                    // We were started with startForegroundService(), so we must not
+                    // just return without calling startForeground().
+                    stopSelf()
                 }
             }
 
@@ -94,19 +125,39 @@ class AudioCaptureService : Service() {
 
         if (running.get()) return
 
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
-
         try {
+            createNotificationChannel()
+
+            // FIX: declare the foreground service types explicitly, and keep this
+            // inside the try block so a SecurityException is caught and logged.
+            // Order matters: startForeground() must run BEFORE getMediaProjection().
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= 30) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            }
 
             val manager = getSystemService(
                 Context.MEDIA_PROJECTION_SERVICE
             ) as MediaProjectionManager
 
-            projection = manager.getMediaProjection(resultCode, data)
+            val mp = manager.getMediaProjection(resultCode, data)
+                ?: throw IllegalStateException("MediaProjection was null")
+            mp.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+            projection = mp
 
             val config =
-                AudioPlaybackCaptureConfiguration.Builder(projection!!)
+                AudioPlaybackCaptureConfiguration.Builder(mp)
                     .addMatchingUsage(
                         android.media.AudioAttributes.USAGE_MEDIA
                     )
@@ -132,15 +183,16 @@ class AudioCaptureService : Service() {
                 AudioFormat.ENCODING_PCM_16BIT
             )
 
-            recorder = AudioRecord.Builder()
+            val rec = AudioRecord.Builder()
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(
                     maxOf(minBuffer, sampleRate)
                 )
                 .setAudioPlaybackCaptureConfig(config)
                 .build()
+            recorder = rec
 
-            if (recorder?.state != AudioRecord.STATE_INITIALIZED) {
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 throw IllegalStateException(
                     "Audio capture could not be initialized"
                 )
@@ -149,10 +201,10 @@ class AudioCaptureService : Service() {
             paused.set(false)
             running.set(true)
 
-            recorder?.startRecording()
+            rec.startRecording()
 
-            thread(name = "AudioCapture") {
-                captureLoop()
+            captureThread = thread(name = "AudioCapture") {
+                captureLoop(rec)
             }
 
             Log.i(TAG, "Audio capture started")
@@ -164,9 +216,10 @@ class AudioCaptureService : Service() {
         }
     }
 
-    private fun captureLoop() {
+    private fun captureLoop(rec: AudioRecord) {
 
         val buffer = ShortArray(2048)
+        val segmenter = PhraseSegmenter { phrase -> submit(phrase) }
 
         while (running.get()) {
 
@@ -179,48 +232,95 @@ class AudioCaptureService : Service() {
                 continue
             }
 
-            val count = recorder?.read(
-                buffer,
-                0,
-                buffer.size
-            ) ?: break
+            val count = rec.read(buffer, 0, buffer.size)
 
-            if (count > 0) {
-
-                // Audio is measured locally for testing.
-                // AI speech recognition and translation
-                // have not yet been connected.
-
-                var energy = 0.0
-
-                for (i in 0 until count) {
-                    energy += buffer[i].toDouble() * buffer[i]
+            when {
+                // FIX: a negative value is an error code (e.g. ERROR_DEAD_OBJECT).
+                // The old loop retried forever at full speed.
+                count < 0 -> {
+                    Log.e(TAG, "AudioRecord.read error: $count")
+                    break
                 }
 
-                val rms = kotlin.math.sqrt(energy / count)
+                count == 0 -> {
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
 
-                Log.v(TAG, "Audio captured; RMS=$rms")
+                else -> segmenter.feed(buffer, count)
             }
         }
 
         Log.i(TAG, "Audio capture loop ended")
     }
 
+    // Runs on the worker thread, never on the audio thread, so a slow network
+    // can't make the recorder drop audio.
+    private fun submit(pcm: ShortArray) {
+
+        worker.execute {
+            try {
+                val english = client.recognizeEnglish(pcm)
+                if (english.isBlank()) return@execute
+
+                val somali = client.translateToSomali(english)
+                Log.i(TAG, "EN: $english | SO: $somali")
+
+                SubtitleBus.publish(english, somali)
+
+            } catch (e: Exception) {
+
+                Log.e(TAG, "Recognize/translate failed", e)
+
+                // Show errors on screen (at most one per 10 s) so setup
+                // problems such as a wrong API key are visible without logcat.
+                val now = System.currentTimeMillis()
+                if (now - lastErrorAt > 10_000) {
+                    lastErrorAt = now
+                    SubtitleBus.publish("", "Error: ${e.message}")
+                }
+            }
+        }
+    }
+
     private fun stopCapture() {
 
         running.set(false)
+        worker.queue.clear()
         paused.set(false)
 
+        // FIX: stop the recorder first (this unblocks read()), wait for the
+        // capture thread to finish, and only then release the recorder.
         try {
             recorder?.stop()
         } catch (_: Exception) {
         }
 
+        val t = captureThread
+        captureThread = null
+        if (t != null && t !== Thread.currentThread()) {
+            try {
+                t.join(500)
+            } catch (_: InterruptedException) {
+            }
+        }
+
         recorder?.release()
         recorder = null
 
-        projection?.stop()
+        // Unregister first so stop() doesn't call back into stopCapture().
+        val mp = projection
         projection = null
+        if (mp != null) {
+            try {
+                mp.unregisterCallback(projectionCallback)
+                mp.stop()
+            } catch (_: Exception) {
+            }
+        }
 
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -281,6 +381,8 @@ class AudioCaptureService : Service() {
         if (running.get()) {
             stopCapture()
         }
+
+        worker.shutdownNow()
 
         super.onDestroy()
     }
