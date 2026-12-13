@@ -1,7 +1,7 @@
 package com.example.somalilivetranslator
 
-import android.text.Html
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -9,104 +9,87 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/**
- * Two blocking calls. Always call them from a background thread.
- *
- * Uses only classes built into Android (HttpURLConnection, org.json), so no
- * new Gradle dependencies are needed.
- */
+/** Gemini version. Blocking calls: use from a background thread only. */
 class TranslationClient(private val apiKey: String) {
 
     companion object {
-        private const val SPEECH_URL =
-            "https://speech.googleapis.com/v1/speech:recognize"
-        private const val TRANSLATE_URL =
-            "https://translation.googleapis.com/language/translate/v2"
+        private const val MODEL = "gemini-3.5-flash-lite"
+        private const val URL_TEXT =
+            "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
     }
 
-    /** English speech (16 kHz mono PCM16) to English text. Returns "" if nothing was recognized. */
+    private var lastEnglish = ""
+    private var lastSomali = ""
+
+    /** One request returns both English and Somali; Somali is saved for the next call. */
     fun recognizeEnglish(pcm: ShortArray): String {
-
-        val bytes = ByteBuffer.allocate(pcm.size * 2)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .also { buf -> pcm.forEach { buf.putShort(it) } }
-            .array()
-
-        val body = JSONObject()
-            .put(
-                "config", JSONObject()
-                    .put("encoding", "LINEAR16")
-                    .put("sampleRateHertz", 16000)
-                    .put("languageCode", "en-US")
-            )
-            .put(
-                "audio", JSONObject()
-                    .put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
-            )
-            .toString()
-
-        val response = JSONObject(post(SPEECH_URL, body))
-        val results = response.optJSONArray("results") ?: return ""
-
-        val text = StringBuilder()
-        for (i in 0 until results.length()) {
-            val alternatives = results.getJSONObject(i).optJSONArray("alternatives")
-            if (alternatives != null && alternatives.length() > 0) {
-                text.append(alternatives.getJSONObject(0).optString("transcript")).append(' ')
-            }
-        }
-        return text.toString().trim()
+        val audio = JSONObject().put(
+            "inlineData", JSONObject()
+                .put("mimeType", "audio/wav")
+                .put("data", Base64.encodeToString(toWav(pcm), Base64.NO_WRAP))
+        )
+        val prompt = JSONObject().put(
+            "text",
+            "Transcribe the English speech and translate it into Somali. " +
+                "Reply only with JSON: {\"english\":\"...\",\"somali\":\"...\"}. " +
+                "If there is no clear speech, use empty strings."
+        )
+        val result = JSONObject(generate(JSONArray().put(prompt).put(audio), true))
+        lastEnglish = result.optString("english").trim()
+        lastSomali = result.optString("somali").trim()
+        return lastEnglish
     }
 
-    /** English text to Somali text. */
     fun translateToSomali(english: String): String {
-
-        val body = JSONObject()
-            .put("q", english)
-            .put("source", "en")
-            .put("target", "so")
-            .put("format", "text")
-            .toString()
-
-        val response = JSONObject(post(TRANSLATE_URL, body))
-        val translated = response
-            .getJSONObject("data")
-            .getJSONArray("translations")
-            .getJSONObject(0)
-            .getString("translatedText")
-
-        // The API can return HTML entities such as &#39; even in text mode.
-        return Html.fromHtml(translated, Html.FROM_HTML_MODE_LEGACY).toString()
+        if (english == lastEnglish && lastSomali.isNotEmpty()) return lastSomali
+        val prompt = JSONObject().put(
+            "text", "Translate into Somali. Reply with the translation only:\n$english"
+        )
+        return generate(JSONArray().put(prompt), false)
     }
 
-    private fun post(url: String, json: String): String {
+    private fun toWav(pcm: ShortArray): ByteArray {
+        val dataSize = pcm.size * 2
+        val b = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        b.put("RIFF".toByteArray()).putInt(36 + dataSize).put("WAVE".toByteArray())
+        b.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
+        b.putInt(16000).putInt(32000).putShort(2).putShort(16)
+        b.put("data".toByteArray()).putInt(dataSize)
+        pcm.forEach { b.putShort(it) }
+        return b.array()
+    }
 
-        val conn = URL(url).openConnection() as HttpURLConnection
+    private fun generate(parts: JSONArray, wantJson: Boolean): String {
+        val body = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+        if (wantJson) {
+            body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+        }
+
+        val conn = URL(URL_TEXT).openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
             conn.connectTimeout = 10_000
             conn.readTimeout = 20_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            // Key goes in a header, not in the URL, so it can't leak into logs.
             conn.setRequestProperty("x-goog-api-key", apiKey)
-
-            conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) throw IOException("HTTP $code: ${text.take(200)}")
 
-            if (code !in 200..299) {
-                val message = try {
-                    JSONObject(text).getJSONObject("error").getString("message")
-                } catch (_: Exception) {
-                    text.take(200)
-                }
-                throw IOException("HTTP $code: $message")
+            val out = JSONObject(text)
+                .getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts")
+            val answer = StringBuilder()
+            for (i in 0 until out.length()) {
+                val part = out.getJSONObject(i)
+                if (!part.optBoolean("thought")) answer.append(part.optString("text"))
             }
-            return text
-
+            return answer.toString().trim()
         } finally {
             conn.disconnect()
         }
