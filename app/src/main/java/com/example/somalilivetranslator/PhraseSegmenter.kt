@@ -22,7 +22,7 @@ class PhraseSegmenter(private val onPhrase: (ShortArray) -> Unit) {
         const val SPEECH_RMS = 400.0
         const val SILENCE_FRAMES_TO_END = 4   // about 0.5 s of quiet ends a phrase
         const val MIN_SPEECH_FRAMES = 3       // ignore blips shorter than about 0.4 s
-        const val MAX_FRAMES = 70             // force a cut at about 9 s
+        const val MAX_FRAMES = 39             // force a cut at about 5 s
         const val PREROLL_FRAMES = 2          // keep a little audio before speech starts
     }
 
