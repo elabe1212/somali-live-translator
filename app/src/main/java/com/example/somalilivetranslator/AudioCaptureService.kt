@@ -269,7 +269,7 @@ class AudioCaptureService : Service() {
                 val somali = client.translateToSomali(english)
                 Log.i(TAG, "EN: $english | SO: $somali")
 
-                SubtitleBus.publish(english, somali)
+                SubtitleBus.publish("", somali)
 
             } catch (e: Exception) {
 
@@ -278,7 +278,7 @@ class AudioCaptureService : Service() {
                 // Show errors on screen (at most one per 10 s) so setup
                 // problems such as a wrong API key are visible without logcat.
                 val now = System.currentTimeMillis()
-                if (now - lastErrorAt > 10_000) {
+                if (e.message?.startsWith("HTTP 429") != true && now - lastErrorAt > 10_000) {
                     lastErrorAt = now
                     SubtitleBus.publish("", "Error: ${e.message}")
                 }
